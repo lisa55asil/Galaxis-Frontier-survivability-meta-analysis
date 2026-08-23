@@ -1,0 +1,411 @@
+---
+title: "Galaxis Frontier Impact on Cull Risk: Trial-level Livability Meta-analysis"
+---
+
+```{r setup, include=FALSE}
+rm(list=ls())
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(tidyverse)
+library(survival)
+library(survminer)
+library(kableExtra)
+library(broom)
+library(openxlsx)
+library(odbc)
+library(dplyr)
+library(purrr)
+library(readr)
+library(stringr)
+library(tibble)
+library(meta)
+library(here)
+source("health_event_coxph_functions.R")
+
+here::i_am("Figure 2 health events analysis.Rmd")
+
+```
+
+# Import metadata file
+```{r}
+trial_meta <- read_csv("../data/Livability_meta_analysis_21_included_trials_summary.csv") 
+```
+
+
+# Load in pre-made CAH01 health file
+```{r}
+# read in QC data before removing for missing days (e.g. going to hospital!)
+CAH01 <- read_csv("../data/CAH01_health_events.csv")
+```
+
+
+# Figure 2. CAH01 health events
+```{r}
+# categorize list of events for downstream plotting
+
+mastitis_events = CAH01 %>% 
+  filter(grepl("MAS", event) | grepl("3/4", event)) %>%
+  pull(event) %>% unique()
+
+metritis_events = CAH01 %>% 
+  filter(grepl("METRIT", event) | grepl("AFU", event) | grepl("DIRTY", event) | grepl("HARD CALVIN", event),  #"PYO"
+  ) %>%
+  pull(event) %>% unique()
+
+ketosis_events = CAH01 %>%
+  filter(grepl("KETO", event)) %>%  pull(event) %>% unique()
+
+milk_fever = c('MILK FEVER')
+
+inf_events = CAH01 %>%
+  filter(grepl("PNEU", event) | grepl("STAPH", event) | grepl("PINKEYE", event) | grepl("MYCO", event)
+  ) %>%
+  pull(event) %>% unique()
+
+bad_poops = CAH01 %>%
+  filter(grepl("DIARRH", event) 
+  ) %>%
+  pull(event) %>% unique()
+
+lame = CAH01 %>% 
+  filter(grepl("LAM", event) | grepl("FOO", event)) %>%
+  pull(event) %>% unique()
+
+blood = CAH01 %>% 
+  filter(grepl("BLOOD", event)) %>%
+  pull(event) %>% unique()
+
+health_events = c(mastitis_events, metritis_events, inf_events, ketosis_events, bad_poops, lame, blood, milk_fever)
+non_transition = c(mastitis_events, inf_events, bad_poops, lame, blood)
+transition = c(metritis_events, ketosis_events, milk_fever)
+```
+
+
+# defining function to run Cox proportional hazard
+```{r health_events_analysis}
+
+# -------- Define Cox Proportional Hazard analysis function ------ #
+coxph_lr_table <- function(milk_df, events, name_group,
+                           early_event = FALSE, time_var = "dim",
+                           dim.cutoff = 400, MIN_WEEKS_COW = 0,
+                           xlim = c(), ylim = c(), make_plot = TRUE) {
+  stopifnot(is.logical(early_event), length(early_event) == 1L)
+  if (early_event && length(xlim) == 0) xlim <- c(0, 60)
+
+  # --- preprocess ---
+  dat <- milk_df %>%
+    dplyr::group_by(cowid) %>%
+    dplyr::mutate(
+      min_time   = max(week_cow) >= MIN_WEEKS_COW,
+      dim_cutoff = dim_cv < dim.cutoff,
+      treatment  = ifelse(treatment == "Galaxis", "Frontier", treatment),
+      event_trial = event_date >= start_cow
+    ) %>% dplyr::ungroup() %>%
+    dplyr::group_by(cowid) %>%
+    dplyr::mutate(
+      date_diff     = as.numeric(date - event_date),
+      event_dim     = dim     - date_diff,
+      event_day_cow = day_cow - date_diff
+    ) %>% dplyr::ungroup()
+
+  if (early_event) {
+    dat.merg <- dat %>%
+      dplyr::mutate(evt = (Event %in% events) & event_trial & min_time & dim_cutoff & event_dim <= 60) %>%
+      dplyr::filter(dim <= 60 | evt)
+  } else {
+    dat.merg <- dat %>%
+      dplyr::mutate(evt = Event %in% events & event_trial & min_time & dim_cutoff)
+  }
+
+  time_col <- dplyr::case_when(
+    time_var == "dim" ~ "dim",
+    time_var == "day_trial" ~ "day_trial",
+    TRUE ~ "day_cow"
+  )
+
+  with_event <- dat.merg %>%
+    dplyr::filter(evt) %>%
+    dplyr::group_by(cowid) %>%
+    dplyr::arrange(.by_group = TRUE, .data[["day_cow"]]) %>%
+    dplyr::slice(1) %>%
+    dplyr::ungroup() %>%
+    dplyr::mutate(
+      date_diff = as.numeric(date - event_date),
+      dim       = dim - date_diff,
+      day_cow   = day_cow - date_diff
+    ) %>% dplyr::select(-date_diff)
+
+  cows.event <- unique(with_event$cowid)
+
+  without_event <- dat.merg %>%
+    dplyr::filter(!evt, !cowid %in% cows.event) %>%
+    dplyr::group_by(cowid) %>%
+    dplyr::arrange(dplyr::desc(.data[["day_cow"]]), .by_group = TRUE) %>%
+    dplyr::slice(1) %>%
+    dplyr::ungroup()
+
+  all_cows <- dplyr::bind_rows(with_event, without_event) %>%
+    dplyr::mutate(
+      # ensure treatment is available per cow (avoids drops on censoring row)
+      treatment = forcats::fct_relevel(factor(treatment), "Control", "Frontier"),
+      evnt       = evt & min_time & dim_cutoff,
+      lact_group = dplyr::case_when(
+        lact == 1 ~ "1", lact == 2 ~ "2", lact == 3 ~ "3",
+        lact == 4 ~ "4", lact >= 5 ~ "5+"
+      )
+    ) %>%
+    dplyr::filter(!is.na(treatment))
+
+  # ---------- FIX: lock eligible set BEFORE fitting ----------
+  eligible_base <- milk_df %>%
+    dplyr::arrange(cowid, date) %>%
+    dplyr::group_by(cowid) %>%
+    tidyr::fill(treatment, .direction = "downup") %>%
+    dplyr::slice(1) %>%
+    dplyr::filter(!is.na(treatment), dim_cv < dim.cutoff)
+
+  eligible_ids  <- eligible_base$cowid
+  eligible_tran <- eligible_base %>% dplyr::filter(dim <= 60) %>% dplyr::pull(cowid)
+
+  all_cows_fit <- all_cows %>%
+    dplyr::filter(cowid %in% if (early_event) eligible_tran else eligible_ids) %>%
+    droplevels()
+
+  # counts (from the same frozen data used in the model)
+  counts_wide <- all_cows_fit %>%
+    dplyr::group_by(treatment) %>%
+    dplyr::summarise(n = dplyr::n(), events = sum(evnt), .groups = "drop") %>%
+    tidyr::pivot_wider(names_from = treatment, values_from = c(n, events), names_sep = "_")
+
+  # --- Cox model on the frozen data ---
+  ag_model <- switch(
+    time_var,
+    dim = {
+      if (length(unique(all_cows_fit$lact_group)) > 1)
+        survival::coxph(survival::Surv(dim, evnt) ~ treatment + lact_group, data = all_cows_fit, na.action = na.omit)
+      else
+        survival::coxph(survival::Surv(dim, evnt) ~ treatment, data = all_cows_fit, na.action = na.omit)
+    },
+    day_trial = {
+      if (length(unique(all_cows_fit$lact_group)) > 1)
+        survival::coxph(survival::Surv(day_trial, evnt) ~ treatment + lact_group, data = all_cows_fit, na.action = na.omit)
+      else
+        survival::coxph(survival::Surv(day_trial, evnt) ~ treatment, data = all_cows_fit, na.action = na.omit)
+    },
+    {
+      if (length(unique(all_cows_fit$lact_group)) > 1)
+        survival::coxph(survival::Surv(day_cow, evnt) ~ treatment + lact_group, data = all_cows_fit, na.action = na.omit)
+      else
+        survival::coxph(survival::Surv(day_cow, evnt) ~ treatment, data = all_cows_fit, na.action = na.omit)
+    }
+  )
+
+  # HR + adjusted LR p (same rows as model)
+  sm <- summary(ag_model)
+  HR     <- sm$conf.int["treatmentFrontier", "exp(coef)"]
+  CI_low <- sm$conf.int["treatmentFrontier", "lower .95"]
+  CI_high<- sm$conf.int["treatmentFrontier", "upper .95"]
+
+  p_lr <- tryCatch({
+    drop1(ag_model, test = "Chisq")["treatment", "Pr(>Chi)"]
+  }, error = function(e) NA_real_)   # in case a group is missing
+
+  hr_row <- tibble::tibble(
+    event = name_group, time_var = time_var,
+    HR = HR, CI_low = CI_low, CI_high = CI_high, p_lr = p_lr
+  ) %>% dplyr::bind_cols(counts_wide)
+
+  # optional plot based on the same frozen data
+  p <- NULL
+  if (isTRUE(make_plot) && exists("plot_survival")) {
+    p <- plot_survival(
+      model = ag_model, processed_df = all_cows_fit,
+      xlims = xlim, ylims = ylim,
+      event = name_group, time_variable = time_var, method = "survival"
+    )
+  }
+
+  list(hr_table = hr_row, plot = p)
+}
+
+
+
+
+```
+
+```{r, plot_style_function}
+# set the style parameters for the survival plots
+greyscaleize <- function(p,
+                         control_col  = "grey50",
+                         frontier_col = "#009E73",
+                         size = 4.2,
+                         # nudge the labels inside the panel
+                         hjust_in = -0.5,   # more negative = further inside from left edge
+                         vjust_ctrl = 3,  # larger = lower down
+                         vjust_front = 4.3  # place Frontier below Control
+) {
+  p1 <- p +
+    scale_color_manual(values = c(Control = control_col, Frontier = frontier_col),
+                       breaks = c("Control", "Frontier"), name = "Group") +
+    scale_fill_manual(values  = c(Control = control_col, Frontier = frontier_col),
+                      breaks = c("Control", "Frontier"), name = "Group") +
+    scale_linetype_manual(values = c(Control = "solid", Frontier = "longdash"),
+                          breaks = c("Control", "Frontier"), name = "Group") +
+    guides(fill = "none") +
+    theme_minimal(base_size = 16) +
+    theme(
+      legend.position = "none",
+      panel.grid.minor = element_blank(),
+      plot.title = element_text(face = "bold", hjust = 0.5))
+
+  # stamp labels in the upper-left of the panel (no range math needed)
+  p1 +
+    annotate("text", x = -Inf, y =  Inf, label = "Control",
+             colour = control_col, hjust = hjust_in, vjust = vjust_ctrl, size = 6) +
+    annotate("text", x = -Inf, y =  Inf, label = "Frontier",
+             colour = frontier_col, hjust = hjust_in, vjust = vjust_front, size = 6)
+}
+
+
+
+```
+
+
+
+
+```{r}
+# normalize helper for label mismatches
+norm <- function(x) unique(toupper(trimws(x)))
+
+# trial data
+bar20_df <- CAH01 %>%
+  mutate(
+    event_date = as.Date(event_date, "%m-%d-%y"),
+    Event      = toupper(trimws(event))
+  ) %>%
+  filter(day_cow > 0, event_date >= as.Date("2021-12-01"))
+
+# define sets
+TRANSITION_COMPONENTS <- list(
+  Metritis     = norm(metritis_events),
+  Ketosis      = norm("KETOSIS"),
+  `Milk Fever` = norm("MILK FEVER")
+)
+NONTRANSITION_COMPONENTS <- list(
+  Mastitis  = norm(mastitis_events),
+  Lame      = norm(lame),
+  Diarrhea  = norm(bad_poops),
+  Blood     = norm(blood),
+  Infection = norm(inf_events)
+)
+ALL_TRANSITION    <- norm(unlist(TRANSITION_COMPONENTS, use.names = FALSE))
+ALL_HEALTH_EVENTS <- norm(health_events)
+ALL_NONTRANSITION <- setdiff(ALL_HEALTH_EVENTS, ALL_TRANSITION)
+
+# ----- pooled plots -----
+res_trans_all <- coxph_lr_table(
+  bar20_df, events = ALL_TRANSITION, name_group = "All Transition Events",
+  early_event = TRUE, time_var = "dim", xlim = c(0, 400), ylim = c(0, 1), make_plot = TRUE
+)
+res_nontr_all <- coxph_lr_table(
+  bar20_df, events = ALL_NONTRANSITION, name_group = "All Non-Transition Events",
+  early_event = FALSE, time_var = "dim", xlim = c(0, 400), ylim = c(0, 1), make_plot = TRUE
+)
+
+# ------ plot it! -------- #
+p_trans <- greyscaleize(res_trans_all$plot) +
+                coord_cartesian(xlim = c(0, NA), ylim = c(0, 0.15)) +
+                scale_x_continuous(limits = c(0, NA), breaks = seq(0, 400, 20),
+                expand = expansion(mult = 0))
+p_nontr <- greyscaleize(res_nontr_all$plot)
+
+print(p_trans); print(p_nontr)
+ggsave("./figures/fig2a_surv_all_transition.png", p_trans, width = 7, height = 5, dpi = 400)
+ggsave("./figures/fig2b_surv_all_nontransition.png", p_nontr, width = 7, height = 5, dpi = 400)
+
+# ----- one table: pooled + individual components -----
+jobs <- tibble::tibble(
+  grp_name   = c("All Transition Events", names(TRANSITION_COMPONENTS),
+                 "All Non-Transition Events", names(NONTRANSITION_COMPONENTS)),
+  ev_vec     = c(list(ALL_TRANSITION),      unname(TRANSITION_COMPONENTS),
+                 list(ALL_NONTRANSITION),   unname(NONTRANSITION_COMPONENTS)),
+  early_flag = c(TRUE, rep(TRUE,  length(TRANSITION_COMPONENTS)),
+                 FALSE,rep(FALSE, length(NONTRANSITION_COMPONENTS)))
+)
+
+rows <- vector("list", nrow(jobs))
+for (i in seq_len(nrow(jobs))) {
+  rows[[i]] <- tryCatch(
+    coxph_lr_table(
+      bar20_df,
+      events       = as.character(jobs$ev_vec[[i]]),
+      name_group   = jobs$grp_name[i],
+      early_event  = isTRUE(jobs$early_flag[i]),
+      time_var     = "dim",
+      make_plot    = FALSE
+    )$hr_table,
+    error = function(e) {
+      warning(sprintf("[%s] %s", jobs$grp_name[i], conditionMessage(e))); NULL
+    }
+  )
+}
+
+tbl <- bind_rows(rows) %>%
+  mutate(
+    pct_reduction      = (1 - HR) * 100,
+    pct_reduction_low  = (1 - CI_high) * 100,  # invert HR CI
+    pct_reduction_high = (1 - CI_low)  * 100,
+    HR_fmt  = ifelse(is.na(HR), NA_character_,
+                     sprintf("%.3f (%.3f–%.3f)", HR, CI_low, CI_high)),
+    red_fmt = ifelse(is.na(HR), NA_character_,
+                     sprintf("%.1f%% (%.1f–%.1f%%)", pct_reduction, pct_reduction_low, pct_reduction_high)),
+    p_fmt   = ifelse(is.na(p_lr), NA_character_,
+                     format.pval(p_lr, digits = 3, eps = 1e-4))
+  ) %>%
+  mutate(event = factor(event, levels = jobs$grp_name, ordered = TRUE)) %>%
+  arrange(event) %>%
+  select(
+    event, time_var,
+    HR, CI_low, CI_high,
+    p_lr,  # trt p-value
+    HR_fmt, red_fmt, p_fmt,
+    starts_with("n_"), starts_with("events_")
+  )
+
+
+tbl
+
+```
+
+```{r, manuscript_ready_table}
+library(gt)
+library(scales)
+
+fmt_p <- function(p) {
+  p_num <- suppressWarnings(as.numeric(p))
+  dplyr::case_when(
+    is.na(p_num)        ~ NA_character_,
+    p_num < 0.001       ~ "<0.001",
+    TRUE                ~ sprintf("%.3f", round(p_num, 3))
+  )
+}
+
+tbl_out <- tbl %>%
+  transmute(
+    event,
+    `HR (95% CI)`        = sprintf("%.3f (%.3f–%.3f)", HR, CI_low, CI_high),
+    `1–HR (% reduction)` = sprintf("%.1f%% (%.1f–%.1f%%)",
+                                   (1 - HR)*100, (1 - CI_high)*100, (1 - CI_low)*100),
+    `LR p (adj. parity)` = fmt_p(p_lr),          # <- now a character column
+    Control              = n_Control,
+    Frontier             = n_Frontier,
+    `Control `           = events_Control,
+    `Frontier `          = events_Frontier
+  )
+
+tbl_out
+readr::write_excel_csv(tbl_out, "../data/R_data/survival_transition_vs_nontransition_with_components.csv")
+
+```
+
+
+

@@ -1,0 +1,708 @@
+---
+title: "Galaxis Frontier Impact on Cull Risk: Trial-level Livability Meta-analysis"
+---
+
+```{r setup, include=FALSE}
+rm(list=ls())
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(tidyverse)
+library(survival)
+library(survminer)
+library(coxme)
+library(meta)
+library(kableExtra)
+library(openxlsx)
+library(odbc)
+library(here)
+library(readxl)
+
+source("cull_health_functions_pen_coxme.R")  
+
+here::i_am("Figure 1 livability meta-analysis.Rmd")
+
+```
+
+# Import metadata file
+```{r}
+trial_meta <- read_excel("../data/Livability_meta_analysis_21_included_trials_summary.xlsx") 
+```
+
+```{r}
+# --- Check pen replication by treatment arm ---
+pen_replication <- trial_meta %>%
+  dplyr::transmute(
+    trial_site,
+    control_pens  = num_pens_control,
+    frontier_pens = num_pens_frontier
+  ) %>%
+  dplyr::arrange(trial_site)
+
+print(pen_replication, n = Inf)
+```
+```{r}
+# --- Restrict analysis to trials with >= 2 pens per treatment arm ---
+trial_meta <- trial_meta %>%
+  dplyr::filter(
+    num_pens_control >= 2,
+    num_pens_frontier >= 2)
+
+cat("Trials retained for pen-adjusted analysis:",nrow(trial_meta),"\n")
+```
+
+
+# Load in pre-made .rds with all relevant files
+```{r}
+QC_dfs     <- readRDS("../data/R_data/all_qc_files_by_trial_site.rds")
+health_dfs <- readRDS("../data/R_data/all_health_files_by_trial_site.rds")
+```
+
+
+
+# Set up parameters/scripts for running cull analysis
+```{r culling function, message=FALSE, warning=FALSE}
+## ---------- choose trials to run (QC keys) ----------
+trial_keys <- names(QC_dfs)
+
+# make sure that each trial has a matching health file 
+trials <- trial_keys[trial_keys %in% names(health_dfs)]
+
+## ---------- common parameters (single-trial call) ----------
+COMMON <- list(
+  dim.cutoff          = 400,
+  MIN_WEEKS_COW       = 8,
+  time_var            = "day_cow",
+  OUT_TRIAL_CUTOFF    = 30,
+  type_cull           = "all",
+  early_cull          = FALSE,
+  print_excel         = FALSE,
+  ylim                = c(0.9, 1),
+  check_events        = "CULLED",
+  remove_pretrial_DNB = FALSE,
+  save_processed_df   = FALSE
+)
+
+## ---------- helper: fetch matching health df by QC trial key ----------
+get_health_by_qc_key <- function(qc_key) {
+  hits <- which(
+    tolower(names(health_dfs)) == tolower(qc_key)
+  )
+
+  if (!length(hits)) return(NULL)
+
+  health_dfs[[hits[1]]]
+}
+
+# Ensure date column is appropriately assigned (i.e. not character)
+safe_max_date <- function(x) {
+  if (inherits(x, "Date")) {
+    return(max(x, na.rm = TRUE))
+  }
+  # try ISO first, then mdy, then several common formats
+  x_chr <- as.character(x)
+  d <- suppressWarnings(lubridate::ymd(x_chr, quiet = TRUE))
+  if (all(is.na(d))) d <- suppressWarnings(lubridate::mdy(x_chr, quiet = TRUE))
+  if (all(is.na(d))) d <- suppressWarnings(as.Date(x_chr, tryFormats = c(
+    "%Y-%m-%d","%m/%d/%y","%m/%d/%Y","%d/%m/%Y","%d-%b-%Y","%y%m%d"
+  )))
+  if (all(is.na(d))) return(as.Date(NA))
+  max(d, na.rm = TRUE)
+}
+
+## ---------- function to run ONE trial and extract the meta & demographics rows ----------
+run_one_trial <- function(trial_key, trial_meta) {
+  message("Running trial: ", trial_key)
+
+  milk <- QC_dfs[[trial_key]]
+  ev   <- get_health_by_qc_key(trial_key)
+
+  if (is.null(ev)) {
+    stop("No matching health df for ", trial_key, " (", qc_key_to_dusce(trial_key), ")")
+  }
+
+  res <- cull_analysis(
+    milk_df             = milk,
+    event_df            = ev,
+    trial_meta          = trial_meta,
+    dim.cutoff          = COMMON$dim.cutoff,
+    MIN_WEEKS_COW       = COMMON$MIN_WEEKS_COW,
+    time_var            = COMMON$time_var,
+    OUT_TRIAL_CUTOFF    = COMMON$OUT_TRIAL_CUTOFF,
+    type_cull           = COMMON$type_cull,
+    early_cull          = COMMON$early_cull,
+    print_excel         = COMMON$print_excel,
+    ylim                = COMMON$ylim,
+    check_events        = COMMON$check_events,
+    remove_pretrial_DNB = COMMON$remove_pretrial_DNB,
+    save_processed_df   = COMMON$save_processed_df
+  )
+
+  meta <- res$`Meta_analysis_table`
+
+  if (!"estimate" %in% names(meta) && "coefficient" %in% names(meta)) {
+    meta <- dplyr::rename(meta, estimate = coefficient)
+  }
+
+  row <- meta %>% dplyr::filter(grepl("^treatmentFrontier$", factor))
+  if (nrow(row) == 0) row <- meta %>% dplyr::filter(grepl("^treatmentFrontier", factor))
+  if (nrow(row) == 0) stop("Did not find treatmentFrontier row for ", trial_key)
+
+  yi <- as.numeric(row$estimate[1])
+  se <- as.numeric(row$se[1])
+
+  demo <- res$Culled_demographics %>%
+    mutate(across(c(dim, lact), ~ stringr::str_extract(.x, "^[0-9.]+"))) %>%
+    summarise(across(c(dim, lact), ~ round(mean(as.numeric(.x), na.rm = TRUE), 2)))
+
+  tibble::tibble(
+    trial_key     = trial_key,
+    n_frontier    = as.numeric(row$`n-fro`[1]),
+    N_frontier    = as.numeric(row$`total-fro`[1]),
+    n_control     = as.numeric(row$`n-con`[1]),
+    N_control     = as.numeric(row$`total-con`[1]),
+    fro_rate_pct  = suppressWarnings(as.numeric(row$fro_rate[1])),
+    con_rate_pct  = suppressWarnings(as.numeric(row$con_rate[1])),
+    yi            = yi,
+    sei           = se,
+    HR            = exp(yi),
+    CI_L          = exp(yi - 1.96 * se),
+    CI_U          = exp(yi + 1.96 * se),
+    trial_weeks   = suppressWarnings(if ("trial_weeks" %in% names(row)) as.numeric(row$trial_weeks[1]) else NA_real_),
+    analysis_date = safe_max_date(milk$date),
+    time_var      = COMMON$time_var,
+    min_weeks     = COMMON$MIN_WEEKS_COW,
+    dim_cutoff    = COMMON$dim.cutoff,
+    out_trial_cut = COMMON$OUT_TRIAL_CUTOFF,
+    early_cull    = COMMON$early_cull
+  ) %>%
+    dplyr::bind_cols(demo)
+}
+
+```
+
+
+
+# test a single farm
+```{r test_one_farm}
+
+one <- run_one_trial("CAH07", trial_meta = trial_meta)
+one
+# See the column names/types
+str(one)
+
+```
+
+
+
+# Loop through all trials
+```{r run_all_trials, message=FALSE, warning=FALSE}
+
+### Loop over **all trials** now (each QC entry)
+trial_keys <- names(QC_dfs)
+meta_feed  <- purrr::map_dfr(trial_keys, ~ tryCatch(run_one_trial(.x, trial_meta = trial_meta), error = function(e) {warning(conditionMessage(e)); NULL})) 
+
+# Export results into table
+#readr::write_csv(meta_feed, "./individual_trial_cull_rate_results_coxme.csv")
+meta_feed
+
+```
+
+
+# Sanity check
+```{r}
+# Did all 20 trials successfully run?
+nrow(meta_feed)
+
+# Did anything disappear?
+setdiff(trial_meta$trial_site, meta_feed$trial_key)
+```
+
+
+
+# Descriptive statistics
+```{r}
+
+# merge metadata and cull model results into one dataframe
+sheet <- merge(meta_feed, trial_meta, by.x = "trial_key", by.y = "trial_site") %>% 
+                dplyr::rename(lact_cull = lact, dim_cull = dim) %>%
+                dplyr::mutate(dim_enroll = rowMeans(dplyr::across(c(avg_dim_control, avg_dim_frontier)), na.rm = TRUE)) %>%
+                dplyr::mutate(lact_enroll = rowMeans(dplyr::across(c(avg_lact_control, avg_lact_frontier)), na.rm = TRUE))
+
+# ----- CONFIG -----
+use_weighted_sd <- FALSE  # set TRUE to use N-weighted SD across sites
+
+# helper: weighted mean
+wmean <- function(x, w) {
+  ok <- !is.na(x) & !is.na(w) & w > 0
+  sum(x[ok] * w[ok], na.rm = TRUE) / sum(w[ok], na.rm = TRUE)
+}
+
+# helper: (optionally weighted) SD of site means
+w_sd <- function(x, w = NULL) {
+  x <- x[!is.na(x)]
+  if (length(x) <= 1) return(NA_real_)
+  if (!use_weighted_sd || is.null(w)) return(stats::sd(x))
+  w <- w[!is.na(w)][seq_along(x)]
+  w <- w / sum(w)
+  mu <- sum(w * x)
+  sqrt(sum(w * (x - mu)^2) / (1 - sum(w^2)))  # unbiased weighted SD
+}
+
+# Format "mean ± SD [min–max]"
+fmt_mm <- function(mu, sd, mn, mx, digits = 2) {
+  sprintf("%s ± %s [%s–%s]",
+          format(round(mu, digits), nsmall = digits),
+          format(round(sd, digits), nsmall = digits),
+          format(round(mn, digits), nsmall = digits),
+          format(round(mx, digits), nsmall = digits))
+}
+
+# Build per-arm summaries from merged `sheet`
+summarize_arm <- function(df, arm = c("control","frontier")) {
+  arm <- match.arg(arm)
+  if (arm == "control") {
+    w   <- df$N_control
+    dim <- df$avg_dim_control
+    lac <- df$avg_lact_control
+    milk<- df$avg_my_control
+    pct1<- df$pct_lact1_control
+    pens<- df$num_pens_control
+    Nsum<- sum(df$N_control, na.rm = TRUE)
+  } else {
+    w   <- df$N_frontier
+    dim <- df$avg_dim_frontier
+    lac <- df$avg_lact_frontier
+    milk<- df$avg_my_frontier
+    pct1<- df$pct_lact1_frontier
+    pens<- df$num_pens_frontier
+    Nsum<- sum(df$N_frontier, na.rm = TRUE)
+  }
+
+  # weighted means
+  mu_dim  <- wmean(dim,  w)
+  mu_lac  <- wmean(lac,  w)
+  mu_milk <- wmean(milk, w)
+  mu_pct1 <- wmean(pct1, w)
+
+  # SD / min / max across trial means (unweighted by default)
+  sd_dim  <- w_sd(dim,  if (use_weighted_sd) w else NULL)
+  sd_lac  <- w_sd(lac,  if (use_weighted_sd) w else NULL)
+  sd_milk <- w_sd(milk, if (use_weighted_sd) w else NULL)
+  sd_pct1 <- w_sd(pct1, if (use_weighted_sd) w else NULL)
+
+  mn_dim  <- min(dim,  na.rm = TRUE); mx_dim  <- max(dim,  na.rm = TRUE)
+  mn_lac  <- min(lac,  na.rm = TRUE); mx_lac  <- max(lac,  na.rm = TRUE)
+  mn_milk <- min(milk, na.rm = TRUE); mx_milk <- max(milk, na.rm = TRUE)
+  mn_pct1 <- min(pct1, na.rm = TRUE); mx_pct1 <- max(pct1, na.rm = TRUE)
+
+  # pens: average per site (unweighted), with SD/min/max
+  mu_pens <- mean(pens, na.rm = TRUE)
+  sd_pens <- sd(pens,   na.rm = TRUE)
+  mn_pens <- min(pens,  na.rm = TRUE)
+  mx_pens <- max(pens,  na.rm = TRUE)
+
+  list(
+    dim   = fmt_mm(mu_dim,  sd_dim,  mn_dim,  mx_dim,  digits = 0),
+    lact  = fmt_mm(mu_lac,  sd_lac,  mn_lac,  mx_lac,  digits = 2),
+    milk  = fmt_mm(mu_milk, sd_milk, mn_milk, mx_milk, digits = 2),  
+    pct1  = fmt_mm(mu_pct1, sd_pct1, mn_pct1, mx_pct1, digits = 1),
+    pens  = fmt_mm(mu_pens, sd_pens, mn_pens, mx_pens, digits = 0),
+    Ntot  = formatC(Nsum, format = "d", big.mark = ",")
+  )
+}
+
+ctrl <- summarize_arm(sheet, "control")
+fro  <- summarize_arm(sheet, "frontier")
+
+table_out <- tibble::tibble(
+  Metric = c("Days in Milk",
+             "Lactation",
+             "Milk Yield (lbs)",
+             "% 1st lactation",
+             "Number Pens (per site)",
+             "Total cows (N)"),
+  Control  = c(ctrl$dim, ctrl$lact, ctrl$milk, ctrl$pct1, ctrl$pens, ctrl$Ntot),
+  Frontier = c(fro$dim,  fro$lact,  fro$milk,  fro$pct1,  fro$pens,  fro$Ntot)
+)
+
+print(table_out)
+
+
+
+```
+```{r}
+# --- Trial-level descriptive statistics ---
+trial_summary <- sheet %>%
+  dplyr::summarise(
+    n_trials = dplyr::n(),
+    min_weeks = min(trial_weeks, na.rm = TRUE),
+    median_weeks = median(trial_weeks, na.rm = TRUE),
+    max_weeks = max(trial_weeks, na.rm = TRUE),
+    total_control = sum(N_control, na.rm = TRUE),
+    total_frontier = sum(N_frontier, na.rm = TRUE),
+    total_cows = total_control + total_frontier
+  )
+
+trial_summary
+```
+
+```{r}
+#readr::write_csv(sheet, "./sheet_merged_results_results_coxme.csv")
+
+```
+
+```{r}
+# print control rate cull statistcs
+min(sheet$con_rate_pct)
+max(sheet$con_rate_pct)
+
+mean(sheet$con_rate_pct)
+```
+
+
+```{r}
+# print contorl rate cull statistcs
+min(sheet$N_control)
+max(sheet$N_control)
+min(sheet$N_frontier)
+max(sheet$N_frontier)
+
+```
+
+
+```{r}
+
+# print baseline milk production statistcs
+sheet %>%
+  dplyr::filter(breed != "H/J/X") %>%
+  dplyr::mutate(
+    breed_group = ifelse(breed == "Holstein", "Holstein", "Jersey/Crosses")
+  ) %>%
+  dplyr::group_by(breed_group) %>%
+  dplyr::summarise(
+    n_trials = sum(!is.na(avg_my_control)),
+    mean = mean(avg_my_control, na.rm = TRUE),
+    sd = sd(avg_my_control, na.rm = TRUE),
+    mean_sd = sprintf(
+      "%.1f +/- %.1f",
+      mean(avg_my_control, na.rm = TRUE),
+      sd(avg_my_control, na.rm = TRUE)
+    ),
+    .groups = "drop"
+  )
+
+```
+
+
+
+
+
+
+
+
+
+# Meta-analysis & Forest Plot!!
+
+
+# building meta table by merging CoxME results and metadata
+```{r}
+# --- Build meta table from per-trial results ---
+
+Holstein      <- c("Holstein")
+Non_holstein  <- c("H/J/X", "Jersey", "J/X", "Tricrosses")
+
+Western_states    <- c("WA", "CA", "ID")
+Midwestern_states <- c("OH", "WI", "MN", "SD", "MI")
+
+
+meta <- sheet %>%
+  dplyr::rename(
+    meta_code    = trial_key,
+    `n-fro`      = n_frontier,
+    `total-fro`  = N_frontier,
+    `n-con`      = n_control,
+    `total-con`  = N_control,
+    pens_con     = num_pens_control,
+    pens_fro     = num_pens_frontier,
+    estimate     = yi,            # log(HR)
+    se           = sei,
+    trial_length = trial_weeks
+  ) %>%
+  dplyr::mutate(
+    estimate       = as.numeric(estimate),
+    se             = as.numeric(se),
+    avg_group_size = round((`total-fro` + `total-con`) / 2, 0),
+    # --- breed group ---
+    breed_group = dplyr::case_when(
+      breed %in% Holstein     ~ "Holstein",
+      breed %in% Non_holstein ~ "NonHolstein",
+      TRUE                    ~ "Other"
+    ),
+    # --- region group ---
+    region = dplyr::case_when(
+      state %in% Western_states    ~ "West",
+      state %in% Midwestern_states ~ "Midwest",
+      TRUE                         ~ "Other"
+    ),
+    # --- H5N1 moderator ---
+    H5N1 = factor(
+      ifelse(is.na(H5N1_onset), "No", "Yes"),
+      levels = c("No", "Yes")
+    ),
+    breed_group = factor(breed_group, levels = c("Holstein","NonHolstein","Other")),
+    region      = factor(region, levels = c("West","Midwest","Other"))
+  ) %>%
+  dplyr::mutate(dplyr::across(dplyr::any_of(c("dim_enroll","dim_cull")),
+                              ~ as.integer(round(as.numeric(.), 0)))) %>%
+  dplyr::filter(is.finite(estimate), is.finite(se), se > 0)
+
+```
+
+
+
+# Primary analysis; all trials together
+```{r}
+# --- PRIMARY META-ANALYSIS: all eligible trials ---
+
+m.gen <- meta::metagen(
+  TE = estimate,
+  seTE = se,
+  studlab = meta_code,
+  data = meta,
+  method.tau = "PM",
+  random = TRUE,
+  common = FALSE,
+  sm = "HR",
+  method.random.ci = "HK"
+)
+
+# --- Summarize pooled effect ---
+summarize_meta <- function(m) {
+  tibble::tibble(
+    HR  = exp(m$TE.random),
+    LCL = exp(m$lower.random),
+    UCL = exp(m$upper.random),
+    p   = m$pval.random
+  )
+}
+
+p1 <- summarize_meta(m.gen)
+
+cat(sprintf(
+  "Primary, all trials: HR %.3f (%.3f–%.3f), p=%s\n",
+  p1$HR,
+  p1$LCL,
+  p1$UCL,
+  format.pval(p1$p)
+))
+
+# --- Between-trial heterogeneity ---
+cat(sprintf(
+  paste0(
+    "Heterogeneity: Q = %.2f, df = %.0f, p = %s; ",
+    "I2 = %.1f%% (%.1f–%.1f%%); tau2 = %.4f\n"
+  ),
+  m.gen$Q,
+  m.gen$df.Q,
+  format.pval(m.gen$pval.Q),
+  m.gen$I2 * 100,
+  m.gen$lower.I2 * 100,
+  m.gen$upper.I2 * 100,
+  m.gen$tau^2
+))
+```
+
+```{r}
+# run leave one out analysis on above meta
+loo <- metainf(m.gen, pooled = "random", sortvar = TE)
+
+# Print leave-one-out results sorted by resulting HR
+loo_results <- tibble::tibble(
+  omitted_trial = loo$studlab,
+  HR  = exp(loo$TE),
+  LCL = exp(loo$lower),
+  UCL = exp(loo$upper),
+  p   = loo$pval
+) %>%
+  dplyr::arrange(HR)
+
+loo_results
+
+```
+
+
+```{r}
+# ----- Setting Forest plot style/color parameters -----
+center_lab <- "Effect of Galaxis Frontier\non cull rates"
+leftcols <- c("meta_code","state","breed","pens_con","pens_fro","avg_group_size")
+leftlabs <- c("Commercial\nDairy Trial","State","Breeds","#Pens\nControl","#Pens \nGF","Avg group\nsize")
+
+# Map H5N1 status to forest-plot study order
+is_h5n1 <- meta$H5N1[match(m.gen$studlab, meta$meta_code)] == "Yes"
+
+is_h5n1 <- ifelse(is.na(is_h5n1),FALSE,is_h5n1)
+
+# Gray = H5N1-affected; green = unaffected
+col_sq  <- ifelse(is_h5n1, "gray70", "#009E73")
+col_out <- ifelse(is_h5n1, "gray50", "#01664b")
+
+```
+
+```{r}
+# quick interactive looK!
+meta::forest(
+  m.gen,
+  layout = "BMJ",
+  sortvar = TE,
+  prediction = FALSE,
+  print.tau2 = FALSE,
+  smlab = center_lab,
+  leftcols = leftcols,
+  leftlabs = leftlabs,
+  just.studlab = "right",
+  rightcols = "effect.ci",
+  rightlabs = "Hazard Ratio\n[95% CI]",
+  fontsize = 9,
+  lwd = 1.5,
+  spacing = 1,
+  text.random = "Overall Effect",
+  ff.random = "bold",
+  hetstat = FALSE,
+  test.overall = TRUE,
+  label.test.overall.random = FALSE,
+  print.stat = FALSE,
+  lty.random = 2,
+  col.random = "#009E73",
+  col.diamond = "#444444",
+  col.diamond.lines = "#222222",
+  lwd.square = 2,
+  lwd.diamond = 2.5,
+  squaresize = 1.3,
+  col.square = col_sq,
+  col.square.lines = col_out
+)
+```
+
+
+```{r}
+### Save figure ###
+fig_dir <- "figures"
+
+if (!dir.exists(fig_dir)) {
+  dir.create(fig_dir, recursive = TRUE)}
+
+forest_path <- file.path(
+  fig_dir,
+  "fig1_forest_cull_meta.tiff")
+
+# ----- Save forest plot -----
+grDevices::tiff(
+  forest_path,
+  width = 12,
+  height = 8,
+  units = "in",
+  res = 600,
+  compression = "lzw",
+  pointsize = 10
+)
+
+op <- par(
+  mar = c(4, 18, 2, 2),
+  xpd = NA,
+  pty = "s"
+)
+
+meta::forest(
+  m.gen,
+  layout = "BMJ",
+  sortvar = TE,
+  prediction = FALSE,
+  print.tau2 = FALSE,
+  smlab = center_lab,
+  leftcols = leftcols,
+  leftlabs = leftlabs,
+  just.studlab = "right",
+  rightcols = "effect.ci",
+  rightlabs = "Hazard Ratio\n[95% CI]",
+  fontsize = 10,
+  lwd = 1.5,
+  spacing = 1,
+  text.random = "Overall Effect",
+  ff.random = "bold",
+  hetstat = FALSE,
+  test.overall = TRUE,
+  label.test.overall.random = FALSE,
+  print.stat = FALSE,
+  lty.random = 2,
+  col.random = "#009E73",
+  col.diamond = "#444444",
+  col.diamond.lines = "#222222",
+  lwd.square = 2,
+  lwd.diamond = 2.5,
+  squaresize = 1.3,
+  col.square = col_sq,
+  col.square.lines = col_out
+)
+
+par(op)
+grDevices::dev.off()
+```
+
+
+
+# Moderator analyses
+```{r}
+# helper to print results
+print_moderator <- function(model, label, ref_name, comparison_name) {
+  
+  # coefficients are on log-HR scale
+  b <- coef(model)
+  
+  # estimated HR in each group
+  hr_ref  <- exp(b[1])
+  hr_comp <- exp(b[1] + b[2])
+  
+  # moderator p-value
+  p_mod <- model$pval[2]
+  
+  cat(sprintf(
+    "%s: %s HR = %.3f; %s HR = %.3f; moderator p = %s\n",
+    label,
+    ref_name, hr_ref,
+    comparison_name, hr_comp,
+    format.pval(p_mod, digits = 3)
+  ))
+}
+
+
+# Breed
+m.breed <- meta::metareg(m.gen, ~ breed_group)
+print_moderator(
+  m.breed,
+  "Breed",
+  "Holstein",
+  "Non-Holstein"
+)
+
+# Region
+m.region <- meta::metareg(m.gen, ~ region)
+print_moderator(
+  m.region,
+  "Region",
+  "West",
+  "Midwest"
+)
+
+# H5N1
+m.h5n1 <- meta::metareg(m.gen, ~ H5N1)
+print_moderator(
+  m.h5n1,
+  "H5N1",
+  "Unaffected",
+  "Affected"
+)
+```
+
+
+
+
+
