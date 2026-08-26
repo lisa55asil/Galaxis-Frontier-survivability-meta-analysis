@@ -39,6 +39,7 @@ pen_replication <- trial_meta %>%
 
 print(pen_replication, n = Inf)
 ```
+
 ```{r}
 # --- Restrict analysis to trials with >= 2 pens per treatment arm ---
 trial_meta <- trial_meta %>%
@@ -600,7 +601,7 @@ grDevices::tiff(
   width = 12,
   height = 8,
   units = "in",
-  res = 600,
+  res = 300,
   compression = "lzw",
   pointsize = 10
 )
@@ -651,24 +652,40 @@ grDevices::dev.off()
 
 # Moderator analyses
 ```{r}
-# helper to print results
+# helper to print moderator results with 95% CI
 print_moderator <- function(model, label, ref_name, comparison_name) {
-  
-  # coefficients are on log-HR scale
+
   b <- coef(model)
-  
-  # estimated HR in each group
-  hr_ref  <- exp(b[1])
-  hr_comp <- exp(b[1] + b[2])
-  
-  # moderator p-value
+  V <- vcov(model)
+  z <- qnorm(0.975)
+
+  # Reference group: intercept
+  est_ref <- b[1]
+  se_ref  <- sqrt(V[1, 1])
+
+  # Comparison group: intercept + moderator coefficient
+  est_comp <- b[1] + b[2]
+  se_comp  <- sqrt(
+    V[1, 1] + V[2, 2] + 2 * V[1, 2]
+  )
+
+  # Convert log-HR estimates and CIs to HR scale
+  hr_ref <- exp(est_ref)
+  lo_ref <- exp(est_ref - z * se_ref)
+  hi_ref <- exp(est_ref + z * se_ref)
+
+  hr_comp <- exp(est_comp)
+  lo_comp <- exp(est_comp - z * se_comp)
+  hi_comp <- exp(est_comp + z * se_comp)
+
+  # Moderator p-value
   p_mod <- model$pval[2]
-  
+
   cat(sprintf(
-    "%s: %s HR = %.3f; %s HR = %.3f; moderator p = %s\n",
+    "%s: %s HR = %.2f (95%% CI %.2f–%.2f); %s HR = %.2f (95%% CI %.2f–%.2f); moderator P = %s\n",
     label,
-    ref_name, hr_ref,
-    comparison_name, hr_comp,
+    ref_name, hr_ref, lo_ref, hi_ref,
+    comparison_name, hr_comp, lo_comp, hi_comp,
     format.pval(p_mod, digits = 3)
   ))
 }

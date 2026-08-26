@@ -257,12 +257,12 @@ greyscaleize <- function(p,
       panel.grid.minor = element_blank(),
       plot.title = element_text(face = "bold", hjust = 0.5))
 
-  # stamp labels in the upper-left of the panel (no range math needed)
+  # stamp labels in the upper-left of the panel 
   p1 +
-    annotate("text", x = -Inf, y =  Inf, label = "Control",
-             colour = control_col, hjust = hjust_in, vjust = vjust_ctrl, size = 6) +
-    annotate("text", x = -Inf, y =  Inf, label = "Frontier",
-             colour = frontier_col, hjust = hjust_in, vjust = vjust_front, size = 6)
+    annotate("text", x = 6, y =  Inf, label = "Control",
+             colour = control_col, hjust = 0, vjust = 2, size = 6) +
+    annotate("text", x = 6, y =  Inf, label = "GF",
+             colour = frontier_col, hjust = 0, vjust = 3.4, size = 6)
 }
 
 
